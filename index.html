@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Arbeitszeitbetrug – Fernsteuerung</title>
+<style>
+  * { box-sizing: border-box; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+  html, body { margin: 0; height: 100%; background: #14171c; color: #e8eaed;
+    font-family: -apple-system, system-ui, sans-serif; touch-action: none; overflow: hidden; }
+  main { display: flex; flex-direction: column; align-items: center; gap: 14px;
+    padding: 16px; height: 100%; max-width: 480px; margin: 0 auto; }
+  h1 { font-size: 18px; margin: 4px 0 0; font-weight: 600; }
+  #status { font-size: 14px; color: #9aa0a6; min-height: 18px; text-align: center; }
+  #status.ok { color: #5ccf7a; }
+  #status.fehler { color: #ff6b6b; }
+  button { font: inherit; border: 0; border-radius: 12px; padding: 14px 20px; color: #fff; }
+  #verbinden { background: #2f6fec; width: 100%; font-size: 17px; font-weight: 600; }
+  #verbinden.trennen { background: #444a54; }
+  #feld { position: relative; width: min(82vw, 320px); aspect-ratio: 1; border-radius: 50%;
+    background: radial-gradient(circle, #232830 0%, #1b1f26 70%); border: 2px solid #343a44; }
+  #feld::before, #feld::after { content: ""; position: absolute; background: #2c323b; }
+  #feld::before { left: 50%; top: 8%; bottom: 8%; width: 2px; transform: translateX(-1px); }
+  #feld::after { top: 50%; left: 8%; right: 8%; height: 2px; transform: translateY(-1px); }
+  #knopf { position: absolute; width: 34%; aspect-ratio: 1; border-radius: 50%; left: 33%; top: 33%;
+    background: #2f6fec; box-shadow: 0 4px 16px rgba(0,0,0,.5); z-index: 2; }
+  .zeile { display: flex; gap: 12px; width: 100%; align-items: center; }
+  .zeile label { font-size: 14px; color: #9aa0a6; white-space: nowrap; }
+  input[type=range] { flex: 1; accent-color: #2f6fec; }
+  #tempo_wert { width: 44px; text-align: right; font-variant-numeric: tabular-nums; }
+  #stopp { background: #d93636; width: 100%; font-size: 20px; font-weight: 700; padding: 18px; }
+  #anzeige { font-size: 13px; color: #9aa0a6; font-variant-numeric: tabular-nums; text-align: center; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Arbeitszeitbetrug</h1>
+  <div id="status">Nicht verbunden</div>
+  <button id="verbinden">Mit Maus verbinden</button>
+
+  <div id="feld"><div id="knopf"></div></div>
+
+  <div class="zeile">
+    <label for="tempo">Tempo</label>
+    <input id="tempo" type="range" min="10" max="100" value="60">
+    <span id="tempo_wert">60 %</span>
+  </div>
+  <div class="zeile">
+    <label for="kurve">Kurve</label>
+    <input id="kurve" type="range" min="20" max="100" value="60">
+    <span id="kurve_wert" style="width:44px;text-align:right">60 %</span>
+  </div>
+
+  <button id="stopp">STOPP</button>
+  <div id="anzeige">links 0 · rechts 0 · Akku –</div>
+</main>
+
+<script>
+const UART = "6e400001-b5a3-f393-e0a9-e50e24dcca9e";
+const RX   = "6e400002-b5a3-f393-e0a9-e50e24dcca9e";   // Handy -> Maus
+const TX   = "6e400003-b5a3-f393-e0a9-e50e24dcca9e";   // Maus -> Handy
+const NAME = "Arbeitszeitbetrug";
+
+const $ = id => document.getElementById(id);
+let geraet = null, rx = null, senden_laeuft = false;
+let jx = 0, jy = 0;          // Joystick -1 ... 1
+let links = 0, rechts = 0;
+
+function status(text, art) { const s = $("status"); s.textContent = text; s.className = art || ""; }
+
+// ---------- Verbinden ----------
+$("verbinden").addEventListener("click", async () => {
+  if (geraet && geraet.gatt.connected) { geraet.gatt.disconnect(); return; }
+  if (!navigator.bluetooth) {
+    status("Kein Web Bluetooth – Seite bitte in Bluefy öffnen (über https).", "fehler"); return;
+  }
+  try {
+    status("Suche Maus …");
+    geraet = await navigator.bluetooth.requestDevice({
+      filters: [{ name: NAME }], optionalServices: [UART] });
+    geraet.addEventListener("gattserverdisconnected", getrennt);
+    const server = await geraet.gatt.connect();
+    const dienst = await server.getPrimaryService(UART);
+    rx = await dienst.getCharacteristic(RX);
+    const tx = await dienst.getCharacteristic(TX);
+    await tx.startNotifications();
+    tx.addEventListener("characteristicvaluechanged", e => {
+      const text = new TextDecoder().decode(e.target.value).trim();
+      if (text.startsWith("A,")) akku = parseFloat(text.slice(2));
+      anzeigen();
+    });
+    status("Verbunden", "ok");
+    $("verbinden").textContent = "Trennen";
+    $("verbinden").classList.add("trennen");
+    sendeSchleife();
+  } catch (err) {
+    status("Verbindung fehlgeschlagen: " + err.message, "fehler");
+  }
+});
+
+function getrennt() {
+  rx = null;
+  status("Verbindung getrennt", "fehler");
+  $("verbinden").textContent = "Mit Maus verbinden";
+  $("verbinden").classList.remove("trennen");
+}
+
+// ---------- Senden (alle 100 ms, auch im Stand = Lebenszeichen) ----------
+async function sendeSchleife() {
+  if (senden_laeuft) return;
+  senden_laeuft = true;
+  const enc = new TextEncoder();
+  while (rx) {
+    try {
+      const daten = enc.encode(`M,${links},${rechts}\n`);
+      if (rx.writeValueWithoutResponse) await rx.writeValueWithoutResponse(daten);
+      else await rx.writeValue(daten);
+    } catch (e) { /* einzelner Fehler: beim nächsten Mal wieder */ }
+    await new Promise(r => setTimeout(r, 100));
+  }
+  senden_laeuft = false;
+}
+
+// ---------- Joystick ----------
+const feld = $("feld"), knopf = $("knopf");
+let aktiv = null;
+
+function knopfSetzen() {
+  const r = feld.clientWidth / 2;
+  const k = knopf.clientWidth / 2;
+  knopf.style.left = (r + jx * (r - k) - k) + "px";
+  knopf.style.top  = (r - jy * (r - k) - k) + "px";
+}
+
+function joystick(e) {
+  const b = feld.getBoundingClientRect();
+  const r = b.width / 2;
+  let x = (e.clientX - b.left - r) / r;
+  let y = -(e.clientY - b.top - r) / r;
+  const l = Math.hypot(x, y);
+  if (l > 1) { x /= l; y /= l; }
+  jx = x; jy = y;
+  berechnen();
+}
+
+feld.addEventListener("pointerdown", e => { aktiv = e.pointerId; feld.setPointerCapture(e.pointerId); joystick(e); });
+feld.addEventListener("pointermove", e => { if (e.pointerId === aktiv) joystick(e); });
+["pointerup", "pointercancel"].forEach(t => feld.addEventListener(t, e => {
+  if (e.pointerId !== aktiv) return;
+  aktiv = null; jx = 0; jy = 0; berechnen();
+}));
+
+// ---------- Mischen: vor/zurück + Kurve -> linkes/rechtes Rad ----------
+function berechnen() {
+  const tempo = +$("tempo").value / 100;
+  const kurve = +$("kurve").value / 100;
+  let y = Math.abs(jy) < 0.08 ? 0 : jy;     // Totzone
+  let x = Math.abs(jx) < 0.12 ? 0 : jx;     // x = 0 -> echtes Geradeaus (Encoder-Regelung)
+  let l = y + x * kurve;
+  let r = y - x * kurve;
+  const m = Math.max(1, Math.abs(l), Math.abs(r));
+  links  = Math.round(l / m * tempo * 100);
+  rechts = Math.round(r / m * tempo * 100);
+  knopfSetzen();
+  anzeigen();
+}
+
+let akku = null;
+function anzeigen() {
+  $("anzeige").textContent =
+    `links ${links} · rechts ${rechts} · Akku ${akku ? akku.toFixed(2) + " V" : "–"}`;
+}
+
+$("tempo").addEventListener("input", () => { $("tempo_wert").textContent = $("tempo").value + " %"; berechnen(); });
+$("kurve").addEventListener("input", () => { $("kurve_wert").textContent = $("kurve").value + " %"; berechnen(); });
+
+$("stopp").addEventListener("pointerdown", () => {
+  jx = 0; jy = 0; aktiv = null; berechnen();
+  if (rx) rx.writeValue(new TextEncoder().encode("S\n")).catch(() => {});
+});
+
+window.addEventListener("resize", knopfSetzen);
+knopfSetzen();
+</script>
+</body>
+</html>
